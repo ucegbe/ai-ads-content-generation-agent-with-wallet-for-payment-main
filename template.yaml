@@ -1,0 +1,555 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Agentic Commerce Infrastructure - EC2, CloudFront, S3, Secrets Manager, and IAM'
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues:
+      - t3.small
+      - t3.medium
+      - t3.large
+      - t3.xlarge
+    Description: EC2 instance type
+
+  LatestUbuntuAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id
+    Description: Latest Ubuntu 22.04 LTS AMI ID
+
+Resources:
+  # ECR Repository
+  AgenticCommerceECR:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub '${AWS::StackName}-agent-repo'
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      Tags:
+        - Key: Name
+          Value: Agentic Commerce ECR Repository
+
+  # IAM Role for Agent Core Runtime
+  AgentCoreRuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: agent-core-run
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*'
+      Policies:
+        - PolicyName: AgentCoreRuntimePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ECRImageAccess
+                Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt AgenticCommerceECR.Arn
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogStreams
+                  - logs:CreateLogGroup
+                Resource: !Sub 'arn:aws:logs:*:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*'
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                Resource: !Sub 'arn:aws:logs:*:${AWS::AccountId}:log-group:*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:*:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*:log-stream:*'
+              - Sid: ECRTokenAccess
+                Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - xray:GetSamplingRules
+                  - xray:GetSamplingTargets
+                Resource: '*'
+              - Effect: Allow
+                Resource: '*'
+                Action: cloudwatch:PutMetricData
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: bedrock-agentcore
+              - Sid: GetAgentAccessToken
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetWorkloadAccessTokenForJWT
+                  - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+                Resource:
+                  - !Sub 'arn:aws:bedrock-agentcore:*:${AWS::AccountId}:workload-identity-directory/default'
+                  - !Sub 'arn:aws:bedrock-agentcore:*:${AWS::AccountId}:workload-identity-directory/default/workload-identity/agentName-*'
+              - Sid: SecretsManagerAccess
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: !Ref AgenticCommerceSecret
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt BuyerS3Bucket.Arn
+                  - !Sub '${BuyerS3Bucket.Arn}/*'
+              - Sid: BedrockModelInvocation
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - 'arn:aws:bedrock:*::foundation-model/*'
+                  - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:*'
+              - Sid: ReadSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref AgenticCommerceSecret
+      Tags:
+        - Key: Name
+          Value: Agent Core Runtime Role
+
+  # EC2 Key Pair
+  EC2KeyPair:
+    Type: AWS::EC2::KeyPair
+    Properties:
+      KeyName: !Sub '${AWS::StackName}-keypair'
+      KeyType: rsa
+      KeyFormat: pem
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-keypair'
+
+  # Security Group for EC2
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Agentic Commerce EC2 instance
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH access
+        - IpProtocol: tcp
+          FromPort: 4021
+          ToPort: 4021
+          SourcePrefixListId: pl-3b927c52  # CloudFront managed prefix list for global regions
+          Description: Application port from CloudFront
+      Tags:
+        - Key: Name
+          Value: agentic-commerce-sg
+
+  # IAM Role for EC2
+  EC2Role:
+    Type: AWS::IAM::Role
+    DependsOn: AgentCoreRuntimeRole
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-ec2-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/BedrockAgentCoreFullAccess
+      Policies:
+        - PolicyName: S3SellerBucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                  - s3:GetObject
+                  - s3:GeneratePresignedUrl
+                Resource: !Sub '${SellerS3Bucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt SellerS3Bucket.Arn
+        - PolicyName: S3BuyerBucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource: 
+                  - !GetAtt BuyerS3Bucket.Arn
+                  - !Sub '${BuyerS3Bucket.Arn}/*'
+        - PolicyName: BedrockModelAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - arn:aws:bedrock:*::foundation-model/*
+                  - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:*'
+        - PolicyName: SecretsManagerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                  - secretsmanager:UpdateSecret
+                  - secretsmanager:CreateSecret
+                Resource: !Ref AgenticCommerceSecret
+        - PolicyName: PassRoleAgentCoreRuntime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource: !GetAtt AgentCoreRuntimeRole.Arn
+        - PolicyName: ECRActions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:GetRepositoryPolicy
+                  - ecr:DescribeRepositories
+                  - ecr:ListImages
+                  - ecr:DescribeImages
+                  - ecr:BatchGetImage
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !GetAtt AgenticCommerceECR.Arn
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: '*'
+
+  # IAM Instance Profile
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2Role
+
+  # EC2 Instance
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestUbuntuAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref EC2KeyPair
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+
+          # Install Docker
+          # Add Docker's official GPG key:
+          sudo apt update
+          sudo apt install ca-certificates curl
+          sudo install -m 0755 -d /etc/apt/keyrings
+          sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          sudo chmod a+r /etc/apt/keyrings/docker.asc
+
+          # Add the repository to Apt sources:
+          sudo tee /etc/apt/sources.list.d/docker.sources <<EOF
+          Types: deb
+          URIs: https://download.docker.com/linux/ubuntu
+          Suites: jammy
+          Components: stable
+          Signed-By: /etc/apt/keyrings/docker.asc
+          EOF
+
+          sudo apt update -y
+          sudo apt upgrade -y
+
+          # Install Docker Latest
+          sudo apt install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+          sudo chmod 666 /var/run/docker.sock
+
+          # Install AWS CLI v2
+          curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+          apt-get install -y unzip
+          unzip awscliv2.zip
+          ./aws/install
+
+          # Install additional useful packages
+          sudo apt-get install -y python3 git
+          sudo apt install -y python3-pip
+
+          # Set environment variables for ubuntu user
+          echo "export SELLER_BUCKET=${SellerS3Bucket}" >> /home/ubuntu/.bashrc
+          echo "export BUYER_BUCKET=${BuyerS3Bucket}" >> /home/ubuntu/.bashrc
+          echo "export SECRETS_ARN=${AgenticCommerceSecret}" >> /home/ubuntu/.bashrc
+          echo "export AWS_DEFAULT_REGION=${AWS::Region}" >> /home/ubuntu/.bashrc
+          echo "export AGENT_CORE_ROLE_ARN=${AgentCoreRuntimeRole.Arn}" >> /home/ubuntu/.bashrc
+          echo "export ECR_REPOSITORY_NAME=${AgenticCommerceECR}" >> /home/ubuntu/.bashrc
+          echo "export ECR_REPOSITORY_URI=${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AgenticCommerceECR}" >> /home/ubuntu/.bashrc
+          echo "export SECRET_NAME=${AWS::StackName}-agentic-commerce-secrets" >> /home/ubuntu/.bashrc
+
+      Tags:
+        - Key: Name
+          Value: agentic-commerce-ec2
+
+  # S3 Bucket for Seller
+  SellerS3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-seller-bucket-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Name
+          Value: Seller Data Bucket
+
+  # S3 Bucket for Buyer
+  BuyerS3Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-buyer-bucket-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Name
+          Value: Buyer Data Bucket
+
+  # Secrets Manager Secret
+  AgenticCommerceSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}-agentic-commerce-secrets'
+      Description: 'Secrets for Agentic Commerce application'
+      SecretString: !Sub |
+        {
+          "api_keys": {
+            "coinbase": "your-coinbase-api-key",
+            "weather": "your-weather-api-key",
+            "search": "your-search-api-key"
+          },
+          "blockchain": {
+            "sepolia_rpc": "your-sepolia-rpc-endpoint",
+            "private_key": "your-wallet-private-key"
+          },
+          "application": {
+            "jwt_secret": "your-jwt-secret",
+            "encryption_key": "your-encryption-key"
+          }
+        }
+      Tags:
+        - Key: Name
+          Value: Agentic Commerce Secrets
+
+  # CloudFront Distribution
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: 'Agentic Commerce CloudFront Distribution'
+        DefaultCacheBehavior:
+          TargetOriginId: EC2Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - DELETE
+            - GET
+            - HEAD
+            - OPTIONS
+            - PATCH
+            - POST
+            - PUT
+          CachedMethods:
+            - GET
+            - HEAD
+          ForwardedValues:
+            QueryString: true
+            Headers:
+              - Authorization
+              - Content-Type
+            Cookies:
+              Forward: all
+          MinTTL: 0
+          DefaultTTL: 0
+          MaxTTL: 0
+        Origins:
+          - Id: EC2Origin
+            DomainName: !GetAtt EC2Instance.PublicDnsName
+            CustomOriginConfig:
+              HTTPPort: 4021
+              OriginProtocolPolicy: http-only
+              OriginReadTimeout: 120
+        PriceClass: PriceClass_100
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+      Tags:
+        - Key: Name
+          Value: Agentic Commerce CloudFront
+
+Outputs:
+  EC2InstanceId:
+    Description: 'EC2 Instance ID'
+    Value: !Ref EC2Instance
+    Export:
+      Name: !Sub '${AWS::StackName}-ec2-instance-id'
+
+  EC2PublicIP:
+    Description: 'EC2 Instance Public IP'
+    Value: !GetAtt EC2Instance.PublicIp
+    Export:
+      Name: !Sub '${AWS::StackName}-ec2-public-ip'
+
+  EC2PublicDNS:
+    Description: 'EC2 Instance Public DNS'
+    Value: !GetAtt EC2Instance.PublicDnsName
+    Export:
+      Name: !Sub '${AWS::StackName}-ec2-public-dns'
+
+  KeyPairName:
+    Description: 'EC2 Key Pair Name'
+    Value: !Ref EC2KeyPair
+    Export:
+      Name: !Sub '${AWS::StackName}-keypair-name'
+
+  CloudFrontDomainName:
+    Description: 'CloudFront Distribution Domain Name'
+    Value: !GetAtt CloudFrontDistribution.DomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-cloudfront-domain'
+
+  CloudFrontDistributionId:
+    Description: 'CloudFront Distribution ID'
+    Value: !Ref CloudFrontDistribution
+    Export:
+      Name: !Sub '${AWS::StackName}-cloudfront-id'
+
+  SellerS3BucketName:
+    Description: 'Seller S3 Bucket Name'
+    Value: !Ref SellerS3Bucket
+    Export:
+      Name: !Sub '${AWS::StackName}-seller-bucket'
+
+  BuyerS3BucketName:
+    Description: 'Buyer S3 Bucket Name'
+    Value: !Ref BuyerS3Bucket
+    Export:
+      Name: !Sub '${AWS::StackName}-buyer-bucket'
+
+  SecretsManagerArn:
+    Description: 'Secrets Manager Secret ARN'
+    Value: !Ref AgenticCommerceSecret
+    Export:
+      Name: !Sub '${AWS::StackName}-secrets-arn'
+
+  AgentCoreRuntimeRoleArn:
+    Description: 'Agent Core Runtime IAM Role ARN'
+    Value: !GetAtt AgentCoreRuntimeRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-agent-core-role-arn'
+
+  ECRRepositoryName:
+    Description: 'ECR Repository Name'
+    Value: !Ref AgenticCommerceECR
+    Export:
+      Name: !Sub '${AWS::StackName}-ecr-repo-name'
+
+  ECRRepositoryUri:
+    Description: 'ECR Repository URI'
+    Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${AgenticCommerceECR}'
+    Export:
+      Name: !Sub '${AWS::StackName}-ecr-repo-uri'
+
+  ApplicationURL:
+    Description: 'Application URL via CloudFront'
+    Value: !Sub 'https://${CloudFrontDistribution.DomainName}'
+    Export:
+      Name: !Sub '${AWS::StackName}-app-url'
+
+  DirectEC2URL:
+    Description: 'Direct EC2 Application URL (for testing)'
+    Value: !Sub 'http://${EC2Instance.PublicIp}:4021'
+    Export:
+      Name: !Sub '${AWS::StackName}-direct-url'
+
+  HealthCheckURL:
+    Description: 'Health Check Endpoint'
+    Value: !Sub 'http://${EC2Instance.PublicIp}:4021/health'
+    Export:
+      Name: !Sub '${AWS::StackName}-health-check-url'
+
+  SSHCommand:
+    Description: 'SSH Command to connect to EC2 instance'
+    Value: !Sub 'ssh -i ${EC2KeyPair}.pem ubuntu@${EC2Instance.PublicIp}'
+    Export:
+      Name: !Sub '${AWS::StackName}-ssh-command'
+  
+  SecretsManagerName:
+    Description: 'Secrets Manager Secret Name'
+    Value: !Sub '${AWS::StackName}-agentic-commerce-secrets'
+    Export:
+      Name: !Sub '${AWS::StackName}-secrets-name'
+
+  ECRLoginCommand:
+    Description: 'AWS ECR Docker Login Command'
+    Value: !Sub 'aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com'
+    Export:
+      Name: !Sub '${AWS::StackName}-ecr-login-command'

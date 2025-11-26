@@ -1,0 +1,4 @@
+coinbase-agentkit-strands-agents
+x402
+tavily-python
+uvicorn
